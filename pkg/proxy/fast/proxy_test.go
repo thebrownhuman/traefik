@@ -1,6 +1,7 @@
 package fast
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,6 +20,7 @@ import (
 	"github.com/armon/go-socks5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	ptypes "github.com/traefik/paerser/types"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 	"github.com/traefik/traefik/v3/pkg/config/static"
 	proxyhttputil "github.com/traefik/traefik/v3/pkg/proxy/httputil"
@@ -460,6 +462,85 @@ func TestInvalidStatusCode(t *testing.T) {
 			proxyHandler.ServeHTTP(res, req)
 
 			assert.Equal(t, http.StatusInternalServerError, res.Code)
+		})
+	}
+}
+
+func TestResponseHeaderTimeout(t *testing.T) {
+	testCases := []struct {
+		desc           string
+		beforeStall    string
+		afterStall     string
+		expectedStatus int
+	}{
+		{
+			desc:           "backend silent until after the timeout",
+			afterStall:     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+			expectedStatus: http.StatusGatewayTimeout,
+		},
+		{
+			desc:           "backend stalls while sending the response headers",
+			beforeStall:    "HTTP/1.1 200 OK\r\n",
+			afterStall:     "Content-Length: 2\r\n\r\nok",
+			expectedStatus: http.StatusGatewayTimeout,
+		},
+		{
+			desc:           "backend responds within the timeout",
+			beforeStall:    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+			expectedStatus: http.StatusOK,
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.desc, func(t *testing.T) {
+			backendListener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+
+			done := make(chan struct{})
+			t.Cleanup(func() {
+				close(done)
+				_ = backendListener.Close()
+			})
+
+			go func() {
+				conn, err := backendListener.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+
+				if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
+					return
+				}
+
+				_, _ = conn.Write([]byte(test.beforeStall))
+
+				select {
+				case <-time.After(2 * time.Second):
+				case <-done:
+					return
+				}
+
+				_, _ = conn.Write([]byte(test.afterStall))
+			}()
+
+			builder := NewProxyBuilder(&transportManagerMock{serversTransport: &dynamic.ServersTransport{
+				ForwardingTimeouts: &dynamic.ForwardingTimeouts{ResponseHeaderTimeout: ptypes.Duration(100 * time.Millisecond)},
+			}}, static.FastProxyConfig{})
+
+			serverURL := "http://" + backendListener.Addr().String()
+
+			proxyHandler, err := builder.Build("", testhelpers.MustParseURL(serverURL), true, true)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+			res := httptest.NewRecorder()
+
+			start := time.Now()
+			proxyHandler.ServeHTTP(res, req)
+
+			assert.Equal(t, test.expectedStatus, res.Code)
+			assert.Less(t, time.Since(start), time.Second)
 		})
 	}
 }
